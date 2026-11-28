@@ -1,4 +1,4 @@
-![hey, i'm alpesh. i break things, legally.](assets/hero-light.svg)
+![hey, i'm alpesh. i break things, legally.](assets/hero-dark.svg)
 
 alpesh, aka alpy. 21, mumbai. COO at [Cyber Unbound](https://www.cyberunbound.com/) by day, breaking open-source by every other hour.
 
