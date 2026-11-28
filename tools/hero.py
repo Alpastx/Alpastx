@@ -151,14 +151,8 @@ def intensity(x, y):
     r = math.hypot(dx, dy)
     th = math.atan2(dy, dx)
     grit = .65 + .7 * noise(x, y, 9, 3)
-    if r < R:
-        nx, ny = dx / R, dy / R
-        nz = math.sqrt(max(0.0, 1 - nx * nx - ny * ny))
-        lam = max(0.0, -.52 * nx - .58 * ny + .63 * nz)
-        cloud = noise(x, y, 16, 7) * math.exp(-((dx - 24) ** 2 + (dy - 20) ** 2) / 36 ** 2)
-        rim = math.exp(-((r / R - 1) / .07) ** 2)
-        v = .34 + 1.0 * lam ** 1.3 + .75 * rim - .75 * cloud
-        return max(0.0, v) * (.85 + .3 * noise(x, y, 5, 9))
+    if r < R + 3:
+        return 0.0
     v = .32 * math.exp(-(r - R) / 18) + .1 * math.exp(-(r - R) / 75)
     for ang, ln, wd in SPIKES:
         if r > ln:
@@ -174,6 +168,92 @@ def intensity(x, y):
 
 
 BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
+
+
+def _hash3(ix, iy, iz):
+    n = (ix * 374761393 + iy * 668265263 + iz * 1442695041) & 0xFFFFFFFF
+    n = ((n ^ (n >> 13)) * 1274126177) & 0xFFFFFFFF
+    return (n ^ (n >> 16)) / 0xFFFFFFFF
+
+
+def noise3(x, y, z):
+    ix, iy, iz = math.floor(x), math.floor(y), math.floor(z)
+    fx, fy, fz = x - ix, y - iy, z - iz
+    fx, fy, fz = (f * f * (3 - 2 * f) for f in (fx, fy, fz))
+
+    def lerp(a, b, u):
+        return a + (b - a) * u
+    c = [[[_hash3(ix + i, iy + j, iz + k) for k in (0, 1)] for j in (0, 1)] for i in (0, 1)]
+    return lerp(lerp(lerp(c[0][0][0], c[0][0][1], fz), lerp(c[0][1][0], c[0][1][1], fz), fy),
+                lerp(lerp(c[1][0][0], c[1][0][1], fz), lerp(c[1][1][0], c[1][1][1], fz), fy), fx)
+
+
+def land(X, Y, Z):
+    v, amp, f = 0.0, 1.0, 1.6
+    for _ in range(4):
+        v += amp * noise3(X * f + 7.1, Y * f + 3.3, Z * f + 1.7)
+        amp, f = amp * .5, f * 2.1
+    return v / 1.875 > .54
+
+
+def globe(a, frames=60):
+    """The orb as a spinning planet of ring dots. Land is redrawn per frame and
+    shown one frame at a time; every land cell is a run of grid-aligned tiles
+    filled with a ring pattern, so a frame is a handful of rectangles."""
+    t = a.t
+    step = 6
+    x0, y0 = CX - R, CY - R
+    pats = {}
+    for key, col, sw in (("lit", t["dots"][0], 1.2), ("mid", t["dots"][2], 1.1), ("sea", t["dots"][4], .9)):
+        pid = f"ring-{key}"
+        a.defs.append(f'<pattern id="{pid}" x="{x0}" y="{y0}" width="{step}" height="{step}" patternUnits="userSpaceOnUse">'
+                      f'<circle cx="{step / 2}" cy="{step / 2}" r="1.9" fill="none" stroke="{col}" stroke-width="{sw}"/></pattern>')
+        pats[key] = pid
+    cells = []
+    n = int(2 * R / step) + 1
+    tilt = math.radians(20)
+    ct, st = math.cos(tilt), math.sin(tilt)
+    for j in range(n):
+        for i in range(n):
+            cx, cy = x0 + (i + .5) * step, y0 + (j + .5) * step
+            nx, ny = (cx - CX) / R, (cy - CY) / R
+            if nx * nx + ny * ny >= .97:
+                continue
+            nz = math.sqrt(1 - nx * nx - ny * ny)
+            lam = max(0.0, -.52 * nx - .58 * ny + .63 * nz)
+            cells.append((i, j, nx * ct - ny * st, nx * st + ny * ct, nz, "lit" if lam > .42 else "mid"))
+    rows = {}
+    for i, j, *_ in cells:
+        rows.setdefault(j, []).append(i)
+    sea = "".join(f"M{x0 + min(r) * step} {y0 + j * step}h{(max(r) - min(r) + 1) * step}v{step}h-{(max(r) - min(r) + 1) * step}z"
+                  for j, r in rows.items())
+    out = [f'<path d="{sea}" fill="url(#{pats["sea"]})" opacity=".9"/>']
+    dt = T / frames
+    for f in range(frames):
+        ph = 2 * math.pi * f / frames
+        cp, sp = math.cos(ph), math.sin(ph)
+        runs = {"lit": [], "mid": []}
+        cur = None
+        for i, j, x1, y1, z1, shade in cells + [(None,) * 6]:
+            on = i is not None and land(x1 * cp - z1 * sp, y1, x1 * sp + z1 * cp)
+            if cur and (not on or j != cur[1] or i != cur[2] + 1 or shade != cur[3]):
+                s, jj, e, sh = cur
+                runs[sh].append(f"M{x0 + s * step} {y0 + jj * step}h{(e - s + 1) * step}v{step}h-{(e - s + 1) * step}z")
+                cur = None
+            if on:
+                cur = (cur[0], j, i, shade) if cur else (i, j, i, shade)
+        body = "".join(f'<path d="{"".join(d)}" fill="url(#{pats[k]})"/>' for k, d in runs.items() if d)
+        st0, en = f * dt / T, (f + 1) * dt / T
+        if f == 0:
+            vis = f'<animate attributeName="opacity" values="1;0" keyTimes="0;{en:.4f}" calcMode="discrete" dur="{T}s" repeatCount="indefinite"/>'
+            out.append(f'<g>{vis}{body}</g>')
+        else:
+            vis = (f'<animate attributeName="opacity" values="0;1;0" keyTimes="0;{st0:.4f};{en:.4f}" calcMode="discrete" '
+                   f'dur="{T}s" repeatCount="indefinite"/>')
+            out.append(f'<g opacity="0">{vis}{body}</g>')
+    rim = (f'<circle cx="{CX}" cy="{CY}" r="{R - 1}" fill="none" stroke="{t["dots"][1]}" stroke-opacity=".35" '
+           f'stroke-dasharray="1.5 3"/>')
+    a.add("".join(out) + rim)
 
 
 def orb(a):
@@ -362,6 +442,7 @@ def hero(theme):
     hud(a)
     a.add(f'<circle cx="{CX}" cy="{CY}" r="260" fill="url(#{glow})"/>')
     orb(a)
+    globe(a)
     intro(a)
     return a.save("hey, i'm alpesh. i break things, legally.")
 
