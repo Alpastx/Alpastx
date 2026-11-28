@@ -102,8 +102,7 @@ class Art:
                f'<title>{esc(title)}</title><style>{self.faces_css()}'
                f'text{{white-space:pre;font-variant-ligatures:none}}</style><defs>{"".join(self.defs)}</defs>'
                f'<rect x=".5" y=".5" width="{W - 1}" height="{H - 1}" fill="{t["card"]}" stroke="{t["line"]}"/>'
-               f'{"".join(self.parts)}'
-               f'<rect x="0" y="0" width="36" height="2" fill="{t["acc"]}"/></svg>')
+               f'{"".join(self.parts)}</svg>')
         path = os.path.join(OUT, f"hero-{self.name}.svg")
         with open(path, "w") as fh:
             fh.write(svg)
@@ -147,13 +146,21 @@ SPIKES = [(-62, 250, 20), (-96, 215, 13), (-28, 225, 17), (8, 250, 24), (34, 190
 
 
 def intensity(x, y):
-    dx, dy = x - CX, y - CY
-    r = math.hypot(dx, dy)
-    th = math.atan2(dy, dx)
-    grit = .65 + .7 * noise(x, y, 9, 3)
+    """The soft halo around the globe, drawn in small square dots."""
+    r = math.hypot(x - CX, y - CY)
     if r < R + 3:
         return 0.0
     v = .32 * math.exp(-(r - R) / 18) + .1 * math.exp(-(r - R) / 75)
+    return v * (.65 + .7 * noise(x, y, 9, 3))
+
+
+def spike(x, y):
+    dx, dy = x - CX, y - CY
+    r = math.hypot(dx, dy)
+    if r < R + 3:
+        return 0.0
+    th = math.atan2(dy, dx)
+    v = 0.0
     for ang, ln, wd in SPIKES:
         if r > ln:
             continue
@@ -162,9 +169,9 @@ def intensity(x, y):
             continue
         f = 1 - r / ln
         perp = r * abs(math.sin(d))
-        wpx = wd * f ** .8 + 1.2
-        v += .95 * f ** .55 * math.exp(-(perp / wpx) ** 2)
-    return v * grit
+        wpx = wd * f ** .8 + 2.5
+        v += 1.05 * f ** .55 * math.exp(-(perp / wpx) ** 2)
+    return v * (.75 + .5 * noise(x, y, 9, 3))
 
 
 BAYER = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]]
@@ -196,19 +203,69 @@ def land(X, Y, Z):
     return v / 1.875 > .54
 
 
+STEP = 6
+
+
+def ring_patterns(a):
+    """One ring per grid tile; a rectangle of whole tiles filled with one of
+    these reads as a row of ring dots."""
+    if not getattr(a, "rings", None):
+        t = a.t
+        x0, y0 = CX - R, CY - R
+        a.rings = {}
+        for key, col, sw in (("lit", t["dots"][0], 1.2), ("mid", t["dots"][2], 1.1),
+                             ("dim", t["dots"][3], 1.0), ("sea", t["dots"][4], .9)):
+            pid = f"ring-{key}"
+            a.defs.append(f'<pattern id="{pid}" x="{x0}" y="{y0}" width="{STEP}" height="{STEP}" patternUnits="userSpaceOnUse">'
+                          f'<circle cx="{STEP / 2}" cy="{STEP / 2}" r="1.9" fill="none" stroke="{col}" stroke-width="{sw}"/></pattern>')
+            a.rings[key] = pid
+    return a.rings
+
+
+def runs_path(cells):
+    """(col, row) tiles -> one path of horizontal runs."""
+    x0, y0 = CX - R, CY - R
+    out, cur = [], None
+    for i, j in sorted(cells, key=lambda c: (c[1], c[0])) + [(None, None)]:
+        if cur and (j != cur[1] or i != cur[2] + 1):
+            s, jj, e = cur
+            w = (e - s + 1) * STEP
+            out.append(f"M{x0 + s * STEP} {y0 + jj * STEP}h{w}v{STEP}h-{w}z")
+            cur = None
+        if i is not None:
+            cur = (cur[0], j, i) if cur else (i, j, i)
+    return "".join(out)
+
+
+def rays(a):
+    """The spikes in ring dots, turning slowly around the globe and breathing."""
+    pats = ring_patterns(a)
+    x0, y0 = CX - R, CY - R
+    reach = 260
+    buckets = {"lit": [], "mid": [], "dim": []}
+    for j in range(math.floor((CY - reach - y0) / STEP), math.ceil((CY + reach - y0) / STEP)):
+        for i in range(math.floor((CX - reach - x0) / STEP), math.ceil((CX + reach - x0) / STEP)):
+            x, y = x0 + (i + .5) * STEP, y0 + (j + .5) * STEP
+            v = spike(x, y)
+            if v * .95 <= (BAYER[j % 4][i % 4] + .5) / 16:
+                continue
+            buckets["lit" if v > .75 else "mid" if v > .42 else "dim"].append((i, j))
+    body = "".join(f'<path d="{runs_path(c)}" fill="url(#{pats[k]})"/>' for k, c in buckets.items() if c)
+    spin = (f'<animateTransform attributeName="transform" type="rotate" values="0 {CX} {CY};360 {CX} {CY}" '
+            f'dur="90s" repeatCount="indefinite"/>')
+    pulse = (f'<animateTransform attributeName="transform" type="scale" values="1;1.05;1" dur="{T / 2}s" '
+             f'repeatCount="indefinite" calcMode="spline" keySplines=".42 0 .58 1;.42 0 .58 1" additive="sum"/>')
+    a.add(f'<g>{spin}<g transform="translate({CX} {CY})"><g>{pulse}<g transform="translate({-CX} {-CY})">{body}</g></g></g></g>')
+
+
 def globe(a, frames=60):
     """The orb as a spinning planet of ring dots. Land is redrawn per frame and
     shown one frame at a time; every land cell is a run of grid-aligned tiles
     filled with a ring pattern, so a frame is a handful of rectangles."""
     t = a.t
-    step = 6
+    step = STEP
     x0, y0 = CX - R, CY - R
-    pats = {}
-    for key, col, sw in (("lit", t["dots"][0], 1.2), ("mid", t["dots"][2], 1.1), ("sea", t["dots"][4], .9)):
-        pid = f"ring-{key}"
-        a.defs.append(f'<pattern id="{pid}" x="{x0}" y="{y0}" width="{step}" height="{step}" patternUnits="userSpaceOnUse">'
-                      f'<circle cx="{step / 2}" cy="{step / 2}" r="1.9" fill="none" stroke="{col}" stroke-width="{sw}"/></pattern>')
-        pats[key] = pid
+    pats = ring_patterns(a)
     cells = []
     n = int(2 * R / step) + 1
     tilt = math.radians(20)
@@ -253,7 +310,36 @@ def globe(a, frames=60):
             out.append(f'<g opacity="0">{vis}{body}</g>')
     rim = (f'<circle cx="{CX}" cy="{CY}" r="{R - 1}" fill="none" stroke="{t["dots"][1]}" stroke-opacity=".35" '
            f'stroke-dasharray="1.5 3"/>')
-    a.add("".join(out) + rim)
+    a.add("".join(out) + rim + tracker(a, frames, ct, st))
+
+
+def tracker(a, frames, ct, st):
+    """A pin on a fixed spot of the globe, carried round as it spins and hidden
+    while it is on the far side."""
+    t = a.t
+    lat = math.radians(19)
+    by = -math.sin(lat)
+    lon = next(math.radians(d) for d in range(0, 360, 3)
+               if land(math.cos(lat) * math.cos(math.radians(d)), by, math.cos(lat) * math.sin(math.radians(d))))
+    bx, bz = math.cos(lat) * math.cos(lon), math.cos(lat) * math.sin(lon)
+    pos, vis = [], []
+    for f in range(frames):
+        ph = 2 * math.pi * f / frames
+        cp, sp = math.cos(ph), math.sin(ph)
+        x1, z1 = bx * cp + bz * sp, -bx * sp + bz * cp
+        nx, ny = x1 * ct + by * st, -x1 * st + by * ct
+        pos.append((f * T / frames, f"{CX + nx * R:.1f} {CY + ny * R:.1f}"))
+        vis.append((f * T / frames, 1 if z1 > .2 else 0))
+    move = anim("", pos + [(T, pos[0][1])], "translate", discrete=True)
+    show = anim("opacity", vis + [(T, vis[0][1])], discrete=True)
+    ping = (f'<circle r="4" fill="none" stroke="{t["fg"]}" stroke-width="1.2">'
+            f'<animate attributeName="r" values="4;16" dur="1.6s" repeatCount="indefinite"/>'
+            f'<animate attributeName="opacity" values="1;0" dur="1.6s" repeatCount="indefinite"/></circle>')
+    pin = (f'<circle r="3.2" fill="{t["fg"]}"/><circle r="7" fill="none" stroke="{t["fg"]}" stroke-opacity=".7"/>'
+           f'<path d="M5 -5 L26 -26 H44" fill="none" stroke="{t["fg"]}" stroke-opacity=".8"/>')
+    label = (a.text(48, -30, "MUMBAI, INDIA", "mono", 11, "fg", track=.08)
+             + a.text(48, -17, "19.07°N 72.87°E", "mono", 9, "grey", track=.06))
+    return f'<g opacity="{vis[0][1]}">{show}<g>{move}{ping}{pin}{label}</g></g>'
 
 
 def orb(a):
@@ -311,7 +397,6 @@ def hud(a):
     for ex, ey in ((0, 0), (W, 0), (0, H), (W, H)):
         out.append(f'<line x1="{CX}" y1="{CY}" x2="{ex}" y2="{ey}" stroke="{ln}"/>')
     out.append(f'<line x1="{CX - 260}" y1="{CY}" x2="{W}" y2="{CY}" stroke="{ln}"/>')
-    out.append(f'<line x1="{CX}" y1="44" x2="{CX}" y2="{H - 44}" stroke="{ln}"/>')
     # reticle, slowly turning
     out.append(f'<g transform="translate({CX} {CY})"><g>'
                f'<animateTransform attributeName="transform" type="rotate" values="0;360" dur="60s" repeatCount="indefinite"/>'
@@ -323,15 +408,6 @@ def hud(a):
         out.append(f'<circle cx="{CX}" cy="{CY}" r="{R}" fill="none" stroke="{t["acc"]}" stroke-dasharray="1.5 5" opacity="0">'
                    f'<animate attributeName="r" values="{R};330" dur="4s" begin="{b}s" repeatCount="indefinite"/>'
                    f'<animate attributeName="opacity" values=".8;0" dur="4s" begin="{b}s" repeatCount="indefinite"/></circle>')
-    # a scan line sweeping the orb
-    gid = "scan"
-    a.defs.append(f'<linearGradient id="{gid}" x1="0" x2="1"><stop offset="0" stop-color="{t["acc"]}" stop-opacity="0"/>'
-                  f'<stop offset=".5" stop-color="{t["acc"]}" stop-opacity=".7"/>'
-                  f'<stop offset="1" stop-color="{t["acc"]}" stop-opacity="0"/></linearGradient>')
-    out.append(f'<rect x="{CX - 230}" y="{CY - 220}" width="460" height="1" fill="url(#{gid})">'
-               f'<animate attributeName="y" values="{CY - 220};{CY + 220}" dur="5s" repeatCount="indefinite"/>'
-               f'<animate attributeName="opacity" values="0;1;1;0" keyTimes="0;.15;.85;1" dur="5s" repeatCount="indefinite"/></rect>')
-
     out.append(a.text(W - 36, 30, "19.07°N 72.87°E", "mono", 11, "dim", anchor="end"))
     out.append(a.text(W - 36, H - 18, "28 GHSA / 11 CVE", "mono", 11, "dim", anchor="end"))
     a.add("".join(out))
@@ -343,14 +419,14 @@ def hud(a):
 def intro(a):
     t = a.t
     x0, size, tr = 72, 62, -.045
-    b1, b2 = 214, 286
-    l1, l2 = "hey, i'm alpesh.", "i break things, legally."
+    b1, b2 = 196, 300
+    l1, l2 = "Hey, i'm alpesh.", "i break things, legally."
 
     def wx(line, upto):
         return x0 + (width(line[:upto], "geist", size, tr) + tr * size if upto else 0)
 
     # line 1, with "alpesh." glitching once per loop
-    pre1 = "hey, i'm "
+    pre1 = "Hey, i'm "
     name = "alpesh."
     nx = wx(l1, len(pre1))
     tg = .7
@@ -372,6 +448,7 @@ def intro(a):
     line1 = (a.text(x0, b1, pre1, "geist", size, "fg", tr) + "".join(ghosts)
              + f'<g>{anim("", jit, "translate", discrete=True)}{a.text(nx, b1, name, "geist", size, "fg", tr)}</g>')
     a.add(rise(line1, .2))
+    a.add(rise(a.text(x0 + 3, b1 + 32, "AKA Alpastx / Alpy", "mono", 14, "grey", track=.06), .28, 6))
 
     # line 2, "break" splits apart and snaps back
     tb = 6.4
@@ -403,7 +480,7 @@ def intro(a):
     a.add(rise("".join(parts), .35))
 
     # line 3: a terminal readout cycling through the record, decoding each entry
-    b3, ms = 352, 15
+    b3, ms = 362, 15
     phrases = ["CVE-2026-108598  floci  10.0 critical",
                "CVE-2026-102876  surrealdb  9.6 critical",
                "CVE-2026-89036  appwrite  8.8 high",
@@ -442,9 +519,10 @@ def hero(theme):
     hud(a)
     a.add(f'<circle cx="{CX}" cy="{CY}" r="260" fill="url(#{glow})"/>')
     orb(a)
+    rays(a)
     globe(a)
     intro(a)
-    return a.save("hey, i'm alpesh. i break things, legally.")
+    return a.save("hey, i'm Alpesh. i break things, legally.")
 
 
 if __name__ == "__main__":
